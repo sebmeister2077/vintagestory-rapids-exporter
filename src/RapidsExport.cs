@@ -11,7 +11,7 @@ namespace RapidsExporter
     /// <summary>Writes results in the webmap feature format (abs/rel/flow/height/code/claimed/owner).</summary>
     public static class RapidsExport
     {
-        public static string Write(ICoreServerAPI sapi, RapidsExporterConfig config, RapidScanJob job)
+        public static string Write(ICoreServerAPI sapi, RapidsExporterConfig config, RapidScanJob job, float minLikelihood)
         {
             var spawn = sapi.World.DefaultSpawnPosition.AsBlockPos;
             int spawnX = config.SpawnX ?? spawn.X;
@@ -19,7 +19,8 @@ namespace RapidsExporter
             int spawnZ = config.SpawnZ ?? spawn.Z;
 
             var pos = new BlockPos(0);
-            var features = job.Results.Values
+            var features = job.SnapshotResults()
+                .Where(r => r.Likelihood >= minLikelihood)
                 .OrderBy(r => r.X).ThenBy(r => r.Z).ThenBy(r => r.Y)
                 .Select(r =>
                 {
@@ -35,7 +36,10 @@ namespace RapidsExporter
                         code = new AssetLocation(r.Code).Path,
                         claimed = claim != null,
                         owner = claim?.LastKnownOwnerName,
-                        outflow = r.Outflow
+                        outflow = r.Outflow,
+                        likelihood = Math.Round(r.Likelihood, 3),
+                        certain = r.Certain,
+                        generated = r.Generated
                     };
                 })
                 .ToList();
@@ -52,6 +56,7 @@ namespace RapidsExporter
                 seed = sapi.World.Seed,
                 scan = new
                 {
+                    mode = state.Mode.ToString().ToLowerInvariant(),
                     center = new { x = state.CenterX, z = state.CenterZ },
                     radiusBlocks = state.RadiusBlocks,
                     deleteScannedChunks = state.DeleteScannedChunks,
@@ -59,15 +64,18 @@ namespace RapidsExporter
                     totalColumns = state.TotalColumns,
                     complete = state.Finished,
                     failedColumns = state.FailedColumns.Count,
-                    note = "Positions are the worldgen rapid SOURCE blocks (rapidwater-still-*). 'outflow' is the direction of the carved outlet the water leaves through."
+                    minLikelihood,
+                    replay = state.Stats,
+                    note = "Positions are worldgen rapid SOURCE blocks. 'outflow' = direction of the carved outlet. 'likelihood' = probability the rapid exists in any world with this seed/config (1 = certain; <1 = the chunk's generation-order-dependent last attempt). 'generated' = the block exists in the scanned world (exact mode) vs predicted by replaying the generator."
                 }
             };
 
             string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-            string path = Path.Combine(job.Folder, $"rapids_{stamp}.json");
+            string suffix = minLikelihood > 0 ? $"_min{minLikelihood.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)}" : "";
+            string path = Path.Combine(job.Folder, $"rapids_{stamp}{suffix}.json");
             string json = JsonConvert.SerializeObject(export, Formatting.Indented);
             File.WriteAllText(path, json);
-            File.WriteAllText(Path.Combine(job.Folder, "rapids_latest.json"), json);
+            File.WriteAllText(Path.Combine(job.Folder, $"rapids_latest{suffix}.json"), json);
             return path;
         }
     }

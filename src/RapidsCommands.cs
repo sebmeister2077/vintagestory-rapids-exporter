@@ -41,9 +41,10 @@ namespace RapidsExporter
                 .WithDescription("Find and export worldgen rapids (rapid-water sources).")
                 .RequiresPrivilege(Privilege.controlserver)
                 .BeginSubCommand("scan")
-                    .WithDescription("Scan a square area around the center (absolute block coords, default world spawn). Missing chunks are generated. chunks: keep = leave generated chunks in the save (default), delete = delete every scanned chunk again (THROWAWAY WORLDS ONLY).")
+                    .WithDescription("Scan a square area around the center (absolute block coords, default world spawn). mode: exact = full generation, real rapid blocks + likelihoods (default); fast = terrain-only generation in memory + replay of the rapid generator (~5x faster, approximate). chunks: keep = leave generated chunks in the save (default), delete = delete them again (THROWAWAY WORLDS ONLY).")
                     .WithArgs(
                         p.OptionalInt("radius-blocks", 2048),
+                        p.OptionalWordRange("mode", "exact", "fast"),
                         p.OptionalWordRange("chunks", "keep", "delete"),
                         p.OptionalInt("concurrency", 8),
                         p.OptionalInt("center-x", int.MinValue),
@@ -63,7 +64,8 @@ namespace RapidsExporter
                     .HandleWith(_ => EnsureJob() is { } j ? TextCommandResult.Success(j.StatusText()) : TextCommandResult.Error("No scan exists."))
                 .EndSubCommand()
                 .BeginSubCommand("export")
-                    .WithDescription("Write the rapids found so far to JSON (also done automatically when a scan finishes).")
+                    .WithDescription("Write the rapids found so far to JSON (also done automatically when a scan finishes). Optionally only those with likelihood >= min-likelihood (0..1).")
+                    .WithArgs(p.OptionalDouble("min-likelihood", 0))
                     .HandleWith(OnExport)
                 .EndSubCommand()
                 .BeginSubCommand("reset")
@@ -108,10 +110,11 @@ namespace RapidsExporter
                 return TextCommandResult.Error("An unfinished scan exists. Use /rapids resume, or /rapids reset to discard it.");
 
             int radius = (int)args[0];
-            bool deleteChunks = (args[1] as string) == "delete";
-            int concurrency = (int)args[2];
-            int centerX = (int)args[3];
-            int centerZ = (int)args[4];
+            var mode = (args[1] as string) == "fast" ? ScanMode.Fast : ScanMode.Exact;
+            bool deleteChunks = (args[2] as string) == "delete";
+            int concurrency = (int)args[3];
+            int centerX = (int)args[4];
+            int centerZ = (int)args[5];
 
             if (radius <= 0 || radius > MaxRadius) return TextCommandResult.Error($"radius-blocks must be in (0, {MaxRadius}]");
             if (concurrency < 1 || concurrency > 64) return TextCommandResult.Error("concurrency must be in [1, 64]");
@@ -120,7 +123,7 @@ namespace RapidsExporter
 
             if (deleteChunks)
             {
-                string confirmKey = $"{radius}|{concurrency}|{centerX}|{centerZ}";
+                string confirmKey = $"{radius}|{mode}|{concurrency}|{centerX}|{centerZ}";
                 bool confirmed = pendingDeleteConfirm == confirmKey && sapi.World.ElapsedMilliseconds - pendingDeleteConfirmMs < 60_000;
                 pendingDeleteConfirm = null;
                 if (!confirmed)
@@ -145,6 +148,7 @@ namespace RapidsExporter
                 CenterX = centerX,
                 CenterZ = centerZ,
                 RadiusBlocks = radius,
+                Mode = mode,
                 DeleteScannedChunks = deleteChunks,
                 Concurrency = concurrency,
                 TotalColumns = RapidScanJob.CountColumns(centerX, centerZ, radius),
@@ -171,8 +175,9 @@ namespace RapidsExporter
             var j = EnsureJob();
             if (j == null) return TextCommandResult.Error("No scan exists.");
             LoadConfig();
-            string path = RapidsExport.Write(sapi, config, j);
-            return TextCommandResult.Success($"Exported {j.Results.Count} rapids to {path}");
+            float minLikelihood = (float)(double)args[0];
+            string path = RapidsExport.Write(sapi, config, j, minLikelihood);
+            return TextCommandResult.Success($"Exported rapids with likelihood >= {minLikelihood} ({j.Results.Count} total) to {path}");
         }
 
         private TextCommandResult OnReset(TextCommandCallingArgs args)

@@ -18,6 +18,10 @@
             <HintPath>$(VsDir)\VintagestoryAPI.dll</HintPath>
             <Private>false</Private>
         </Reference>
+        <Reference Include="VSEssentials">
+            <HintPath>$(VsDir)\Mods\VSEssentials.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
         <Reference Include="Newtonsoft.Json">
             <HintPath>$(VsDir)\Lib\Newtonsoft.Json.dll</HintPath>
             <Private>false</Private>

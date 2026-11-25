@@ -22,6 +22,9 @@ namespace RapidsExporter
         /// <summary>Seconds after which an unanswered chunk request is counted as failed.</summary>
         public int RequestTimeoutSeconds { get; set; } = 300;
 
+        /// <summary>Fast mode: seconds after which an unanswered peek is redone as a normal (exact) load.</summary>
+        public int PeekTimeoutSeconds { get; set; } = 20;
+
         /// <summary>
         /// With deletion enabled, a scanned column is deleted only once every column within this many
         /// chunks is scanned too, because worldgen of a column depends on neighbours this far out.
@@ -31,12 +34,21 @@ namespace RapidsExporter
         public int MaxDeletesPerTick { get; set; } = 200;
     }
 
+    public enum ScanMode
+    {
+        /// <summary>Full generation (load, or generate and save): real rapid blocks plus replay likelihoods.</summary>
+        Exact,
+        /// <summary>Terrain-pass-only generation in memory plus replay of the rapid generator: ~5x faster, approximate.</summary>
+        Fast
+    }
+
     /// <summary>Persisted at ModData/rapidsexporter/&lt;savegame&gt;/job.json so long scans can be resumed.</summary>
     public class ScanJobState
     {
         public int CenterX { get; set; }
         public int CenterZ { get; set; }
         public int RadiusBlocks { get; set; }
+        public ScanMode Mode { get; set; }
         /// <summary>Delete scanned columns from the save again (only for throwaway worlds!).</summary>
         public bool DeleteScannedChunks { get; set; }
         public int Concurrency { get; set; }
@@ -50,6 +62,8 @@ namespace RapidsExporter
         public DateTime? FinishedUtc { get; set; }
         public List<int[]> FailedColumns { get; set; } = new();
         public List<int[]> PendingDelete { get; set; } = new();
+        public List<int[]> FallbackColumns { get; set; } = new();
+        public ReplayStats Stats { get; set; } = new();
     }
 
     /// <summary>One worldgen rapid source block ("rapidwater-still-*").</summary>
@@ -62,6 +76,17 @@ namespace RapidsExporter
 
         /// <summary>Horizontal direction (n/e/s/w) of the carved outlet the water flows out of, if found.</summary>
         public string? Outflow { get; set; }
+
+        /// <summary>
+        /// Probability that this rapid exists in a world generated from the same seed and config: 1 for
+        /// certain attempts, frac(attempt count) for the generation-order-dependent last attempt of a chunk.
+        /// </summary>
+        public float Likelihood { get; set; } = 1f;
+
+        public bool Certain { get; set; } = true;
+
+        /// <summary>True if the rapid block exists in the scanned world; false if only predicted by the replay.</summary>
+        public bool Generated { get; set; } = true;
 
         [JsonIgnore]
         public long Key => PosKey(X, Y, Z);

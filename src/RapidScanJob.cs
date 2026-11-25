@@ -6,15 +6,21 @@ using System.IO;
 using System.Linq;
 using Newtonsoft.Json;
 using Vintagestory.API.Common;
+using Vintagestory.API.MathTools;
 using Vintagestory.API.Server;
 
 namespace RapidsExporter
 {
     /// <summary>
-    /// Walks every chunk column of a square area (map region by map region, spiralling out from the
-    /// center), has the server load it (generating and saving it if it does not exist yet), and records
-    /// rapid-water sources. Optionally deletes scanned columns again so the save file does not grow.
-    /// State and results are persisted so the job can be resumed.
+    /// Walks every chunk column of a square area, map region by map region (spiralling out from the
+    /// center), and records rapids:
+    /// - Exact mode: the server loads each column (generating and saving it if missing); real rapid
+    ///   blocks are found and annotated by <see cref="RivuletReplay"/>.
+    /// - Fast mode: each column is generated in memory up to the Terrain pass only and the rapid
+    ///   generator is replayed on it. One real "anchor" column per region keeps the map region loaded,
+    ///   otherwise every peek would regenerate the whole region.
+    /// Optionally deletes generated chunks/regions again so the save does not grow. State and results
+    /// are persisted so the job can be resumed.
     /// </summary>
     public class RapidScanJob
     {
@@ -26,7 +32,7 @@ namespace RapidsExporter
         private readonly ICoreServerAPI sapi;
         private readonly ILogger log;
         private readonly Func<RapidsExporterConfig> getConfig;
-        private readonly ColumnScanner scanner;
+        private readonly ColumnAnalyzer analyzer;
         private readonly string folder;
         private readonly object sync = new();
 
@@ -36,19 +42,45 @@ namespace RapidsExporter
         private readonly (int minCx, int minCz, int maxCx, int maxCz) bounds;
         private readonly int areaWidth;
         private readonly BitArray scanned;
+        private readonly int regionChunks;
+        private readonly List<(int rx, int rz)> regions;
+        private readonly Dictionary<(int rx, int rz), int> regionIndex = new();
+        private int[] regionRemaining = Array.Empty<int>();
+        private bool[] regionCleaned = Array.Empty<bool>();
+
+        // Regions are processed in 2x2 blocks; fast mode loads 4 adjacent anchor columns at a block's center
+        // corner, which keeps all 4 map regions loaded for roughly the cost of a single anchor.
+        private readonly List<(int bx, int bz)> blocks = new();
+        private readonly int[] regionBlock;
+        private int[] blockRemaining = Array.Empty<int>();
+        private bool[] blockCleaned = Array.Empty<bool>();
 
         private IEnumerator<ColumnRef>? cursor;
+        private ColumnRef? pending;
         private bool enumerationDone;
         private long nextOrdinal;
-        private readonly Dictionary<long, (ColumnRef col, long dispatchedMs)> outstanding = new();
+        private readonly Dictionary<long, (ColumnRef col, long dispatchedMs, bool peek)> outstanding = new();
         private readonly SortedSet<long> finishedAboveWatermark = new();
 
-        // Scanned columns waiting until every in-area column within DeleteRadius is scanned too.
+        private sealed class Anchor
+        {
+            public readonly List<(int cx, int cz)> Columns = new();
+            public int LoadedCount;
+            public bool TimedOut;
+            public long RequestedMs;
+            public bool Ready => TimedOut || LoadedCount >= Columns.Count;
+        }
+        private readonly Dictionary<int, Anchor> anchors = new();
+
+        private enum OpKind { DeleteColumn, DeleteRegion, UnloadColumn }
+        private readonly record struct WorldOp(OpKind Kind, int X, int Z);
+
+        // Exact mode: scanned columns waiting until every in-area column within DeleteRadius is scanned too.
         private readonly HashSet<(int cx, int cz)> pendingDelete = new();
-        private readonly Queue<(int cx, int cz)> deleteQueue = new();
-        private IEnumerator<(int cx, int cz)>? sweep;
+        private readonly Queue<WorldOp> opQueue = new();
+        private IEnumerator<WorldOp>? sweep;
         private bool sweepDone;
-        private long columnsDeleted;
+        private long columnsDeleted, regionsDeleted;
 
         private long listenerId = -1;
         private int runId;
@@ -60,7 +92,14 @@ namespace RapidsExporter
 
         public bool Running => listenerId >= 0;
 
+        public List<RapidSource> SnapshotResults()
+        {
+            lock (sync) return Results.Values.ToList();
+        }
+
         public string Folder => folder;
+
+        private bool Fast => State.Mode == ScanMode.Fast;
 
         private int DeleteRadius => Math.Max(1, getConfig().DeleteNeighbourRadius);
 
@@ -74,10 +113,26 @@ namespace RapidsExporter
             this.getConfig = getConfig;
             this.folder = folder;
             State = state;
-            scanner = new ColumnScanner(sapi);
+            analyzer = new ColumnAnalyzer(sapi);
             bounds = Bounds(state.CenterX, state.CenterZ, state.RadiusBlocks);
             areaWidth = bounds.maxCx - bounds.minCx + 1;
             scanned = new BitArray(checked((int)state.TotalColumns));
+            regionChunks = sapi.WorldManager.RegionSize / ChunkSize;
+            regions = SortedRegions();
+            regionBlock = new int[regions.Count];
+            var blockIndex = new Dictionary<(int, int), int>();
+            for (int i = 0; i < regions.Count; i++)
+            {
+                regionIndex[regions[i]] = i;
+                var b = (Util.FloorDiv(regions[i].rx, 2), Util.FloorDiv(regions[i].rz, 2));
+                if (!blockIndex.TryGetValue(b, out int bi))
+                {
+                    bi = blocks.Count;
+                    blockIndex[b] = bi;
+                    blocks.Add(b);
+                }
+                regionBlock[i] = bi;
+            }
             Directory.CreateDirectory(folder);
             LoadResults();
         }
@@ -103,10 +158,14 @@ namespace RapidsExporter
             if (Running || State.Finished) return;
             this.caller = caller;
 
-            if (scanner.RapidSourceBlockTypes == 0)
+            if (!Fast && analyzer.RapidSourceBlockTypes == 0)
                 Notify("WARNING: no 'rapidwater-still-*' block types are registered; nothing can be found.");
 
             runId++;
+            regionRemaining = new int[regions.Count];
+            regionCleaned = new bool[regions.Count];
+            for (int i = 0; i < regions.Count; i++) regionRemaining[i] = RegionColumns(i).Count();
+
             cursor = EnumerateColumns().GetEnumerator();
             nextOrdinal = 0;
             long skip = State.CompletedThrough + 1;
@@ -114,13 +173,25 @@ namespace RapidsExporter
             while (nextOrdinal < skip && cursor.MoveNext())
             {
                 MarkScanned(cursor.Current.Cx, cursor.Current.Cz);
+                regionRemaining[cursor.Current.Region]--;
                 nextOrdinal++;
             }
+            // Regions/blocks finished in an earlier run were cleaned up back then.
+            blockRemaining = new int[blocks.Count];
+            for (int i = 0; i < regions.Count; i++)
+            {
+                regionCleaned[i] = regionRemaining[i] == 0;
+                blockRemaining[regionBlock[i]] += regionRemaining[i];
+            }
+            blockCleaned = blockRemaining.Select(r => r == 0).ToArray();
+
+            pending = null;
             enumerationDone = false;
             outstanding.Clear();
             finishedAboveWatermark.Clear();
+            anchors.Clear();
             pendingDelete.Clear();
-            deleteQueue.Clear();
+            opQueue.Clear();
             sweep = null;
             sweepDone = false;
             foreach (var c in State.PendingDelete) pendingDelete.Add((c[0], c[1]));
@@ -132,7 +203,7 @@ namespace RapidsExporter
             SaveState();
 
             listenerId = sapi.Event.RegisterGameTickListener(_ => OnTick(), TickMs);
-            Notify($"Scanning {State.TotalColumns - skip} of {State.TotalColumns} chunk columns (concurrency={State.Concurrency}, center={State.CenterX},{State.CenterZ}, radius={State.RadiusBlocks}, deleteScannedChunks={State.DeleteScannedChunks}). Use /rapids status.");
+            Notify($"Scanning {State.TotalColumns - skip} of {State.TotalColumns} chunk columns in {regions.Count} regions (mode={State.Mode}, concurrency={State.Concurrency}, center={State.CenterX},{State.CenterZ}, radius={State.RadiusBlocks}, deleteScannedChunks={State.DeleteScannedChunks}). Use /rapids status.");
         }
 
         /// <summary>Stops dispatching; in-flight results arriving later are ignored. Progress is kept.</summary>
@@ -146,7 +217,14 @@ namespace RapidsExporter
                 runId++;
                 outstanding.Clear();
                 finishedAboveWatermark.Clear();
-                while (deleteQueue.Count > 0) pendingDelete.Add(deleteQueue.Dequeue());
+                foreach (var a in anchors.Values)
+                    foreach (var (cx, cz) in a.Columns) sapi.WorldManager.UnloadChunkColumn(cx, cz);
+                anchors.Clear();
+                foreach (var op in opQueue)
+                {
+                    if (op.Kind == OpKind.DeleteColumn) pendingDelete.Add((op.X, op.Z));
+                }
+                opQueue.Clear();
                 SaveState();
                 resultWriter?.Dispose();
                 resultWriter = null;
@@ -164,10 +242,10 @@ namespace RapidsExporter
                 double rate = secs > 0 ? columnsDoneThisRun / secs : 0;
                 string eta = rate > 0 && Running ? TimeSpan.FromSeconds((State.TotalColumns - done) / rate).ToString(@"d\.hh\:mm\:ss") : "-";
                 string phase = State.Finished ? "finished" : Running ? "running" : "paused";
-                string deletes = State.DeleteScannedChunks ? $", deleted {columnsDeleted} (waiting {pendingDelete.Count + deleteQueue.Count})" : "";
-                return $"[rapids] {phase}: {done}/{State.TotalColumns} columns ({pct:F2}%), {Results.Count} rapids found, " +
+                string deletes = State.DeleteScannedChunks ? $", deleted {columnsDeleted} columns/{regionsDeleted} regions (queued {pendingDelete.Count + opQueue.Count})" : "";
+                return $"[rapids] {phase}: {done}/{State.TotalColumns} columns ({pct:F2}%), {Results.Count} rapids, " +
                        $"{rate:F1} columns/s, ETA {eta}, in flight {outstanding.Count}, failed {State.FailedColumns.Count}{deletes}, " +
-                       $"server gen queue {sapi.WorldManager.CurrentGeneratingChunkCount}";
+                       $"server gen queue {sapi.WorldManager.CurrentGeneratingChunkCount}, mode={State.Mode}; {State.Stats}";
             }
         }
 
@@ -178,30 +256,49 @@ namespace RapidsExporter
             {
                 long now = runClock.ElapsedMilliseconds;
                 long timeoutMs = Math.Max(10, getConfig().RequestTimeoutSeconds) * 1000L;
+                long peekTimeoutMs = Math.Max(5, getConfig().PeekTimeoutSeconds) * 1000L;
+                var fallbacks = new List<ColumnRef>();
                 foreach (var kv in outstanding)
                 {
-                    if (now - kv.Value.dispatchedMs > timeoutMs) timedOut.Add(kv.Value.col);
+                    if (kv.Value.peek && now - kv.Value.dispatchedMs > peekTimeoutMs) fallbacks.Add(kv.Value.col);
+                    else if (now - kv.Value.dispatchedMs > timeoutMs) timedOut.Add(kv.Value.col);
+                }
+                // The server occasionally drops peeks (seen next to freshly generated anchor columns): load the
+                // column normally instead, which also gives the exact result for it.
+                foreach (var col in fallbacks)
+                {
+                    State.Stats.PeekFallbacks++;
+                    State.FallbackColumns.Add(new[] { col.Cx, col.Cz });
+                    DispatchLoad(col);
+                }
+                foreach (var a in anchors.Values)
+                {
+                    if (!a.Ready && now - a.RequestedMs > timeoutMs)
+                    {
+                        log.Warning("[rapids] Anchor columns near {0},{1} timed out; peeking without them (slower).", a.Columns[0].cx, a.Columns[0].cz);
+                        a.TimedOut = true;
+                    }
                 }
             }
             foreach (var col in timedOut)
             {
                 log.Warning("[rapids] Column {0},{1} timed out; recorded as failed.", col.Cx, col.Cz);
-                Complete(runId, col, null, failed: true);
+                Complete(runId, col, null, null, failed: true);
             }
 
             lock (sync)
             {
-                ProcessDeletes();
+                ProcessOps();
                 DispatchMore();
 
                 if (enumerationDone && outstanding.Count == 0)
                 {
-                    if (State.DeleteScannedChunks && sweep == null)
+                    if (sweep == null)
                     {
-                        Notify("All columns scanned; deleting the scanned chunks from the save...");
-                        sweep = FinalSweep();
+                        if (State.DeleteScannedChunks) Notify("All columns scanned; deleting remaining generated chunks and regions from the save...");
+                        sweep = FinalSweep().GetEnumerator();
                     }
-                    if (deleteQueue.Count == 0 && (sweep == null || sweepDone))
+                    if (opQueue.Count == 0 && sweepDone)
                     {
                         FinishLocked();
                         return;
@@ -226,26 +323,67 @@ namespace RapidsExporter
 
         private void DispatchMore()
         {
-            while (!enumerationDone && outstanding.Count < State.Concurrency)
+            while (outstanding.Count < State.Concurrency)
             {
-                if (cursor == null || !cursor.MoveNext())
+                if (pending == null)
                 {
-                    enumerationDone = true;
-                    return;
+                    if (enumerationDone || cursor == null || !cursor.MoveNext())
+                    {
+                        enumerationDone = true;
+                        return;
+                    }
+                    pending = cursor.Current with { Ordinal = nextOrdinal++ };
                 }
-                Dispatch(cursor.Current with { Ordinal = nextOrdinal++ });
+
+                var col = pending.Value;
+                if (Fast)
+                {
+                    int block = regionBlock[col.Region];
+                    EnsureAnchor(block);
+                    if (block + 1 < blocks.Count) EnsureAnchor(block + 1);
+                    if (!anchors[block].Ready) return;
+                    pending = null;
+                    DispatchPeek(col);
+                }
+                else
+                {
+                    pending = null;
+                    DispatchLoad(col);
+                }
             }
         }
 
-        private void Dispatch(ColumnRef col)
+        /// <summary>Corner chunk coordinates shared by the 4 regions of a block.</summary>
+        private (int cx, int cz) BlockCenter(int block) => ((blocks[block].bx * 2 + 1) * regionChunks, (blocks[block].bz * 2 + 1) * regionChunks);
+
+        private void EnsureAnchor(int block)
         {
-            outstanding[col.Ordinal] = (col, runClock.ElapsedMilliseconds);
+            if (anchors.ContainsKey(block) || blockRemaining[block] == 0) return;
+            var (ccx, ccz) = BlockCenter(block);
+            var anchor = new Anchor { RequestedMs = runClock.ElapsedMilliseconds };
+            anchor.Columns.AddRange(new[] { (ccx - 1, ccz - 1), (ccx, ccz - 1), (ccx - 1, ccz), (ccx, ccz) });
+            anchors[block] = anchor;
+            int myRun = runId;
+            foreach (var (cx, cz) in anchor.Columns)
+            {
+                sapi.WorldManager.LoadChunkColumnPriority(cx, cz, new ChunkLoadOptions
+                {
+                    KeepLoaded = true,
+                    OnLoaded = () => { lock (sync) { if (myRun == runId) anchor.LoadedCount++; } }
+                });
+            }
+        }
+
+        private void DispatchLoad(ColumnRef col)
+        {
+            outstanding[col.Ordinal] = (col, runClock.ElapsedMilliseconds, false);
             int myRun = runId;
             sapi.WorldManager.LoadChunkColumnPriority(col.Cx, col.Cz, new ChunkLoadOptions
             {
                 OnLoaded = () =>
                 {
                     List<RapidSource>? found = null;
+                    var stats = new ReplayStats();
                     bool failed;
                     try
                     {
@@ -253,19 +391,48 @@ namespace RapidsExporter
                         var column = new IServerChunk?[chunksY];
                         for (int cy = 0; cy < chunksY; cy++) column[cy] = sapi.WorldManager.GetChunk(col.Cx, cy, col.Cz);
                         failed = column.All(c => c == null);
-                        if (!failed) found = scanner.Scan(column, col.Cx, col.Cz);
+                        if (!failed) found = analyzer.AnalyzeGenerated(column, col.Cx, col.Cz, stats);
                     }
                     catch (Exception e)
                     {
                         failed = true;
                         log.Error("[rapids] Scanning column {0},{1} failed: {2}", col.Cx, col.Cz, e);
                     }
-                    Complete(myRun, col, found, failed);
+                    Complete(myRun, col, found, stats, failed);
                 }
             });
         }
 
-        private void Complete(int fromRun, ColumnRef col, List<RapidSource>? found, bool failed)
+        private void DispatchPeek(ColumnRef col)
+        {
+            outstanding[col.Ordinal] = (col, runClock.ElapsedMilliseconds, true);
+            int myRun = runId;
+            sapi.WorldManager.PeekChunkColumn(col.Cx, col.Cz, new ChunkPeekOptions
+            {
+                UntilPass = EnumWorldGenPass.Terrain,
+                OnGenerated = columns =>
+                {
+                    List<RapidSource>? found = null;
+                    var stats = new ReplayStats();
+                    bool failed = false;
+                    try
+                    {
+                        if (columns != null && columns.TryGetValue(new Vec2i(col.Cx, col.Cz), out var chunks) && chunks != null)
+                            found = analyzer.AnalyzeTerrainOnly(chunks, col.Cx, col.Cz, stats);
+                        else
+                            failed = true;
+                    }
+                    catch (Exception e)
+                    {
+                        failed = true;
+                        log.Error("[rapids] Analyzing peeked column {0},{1} failed: {2}", col.Cx, col.Cz, e);
+                    }
+                    Complete(myRun, col, found, stats, failed);
+                }
+            });
+        }
+
+        private void Complete(int fromRun, ColumnRef col, List<RapidSource>? found, ReplayStats? stats, bool failed)
         {
             lock (sync)
             {
@@ -273,6 +440,7 @@ namespace RapidsExporter
                 columnsDoneThisRun++;
 
                 if (failed) State.FailedColumns.Add(new[] { col.Cx, col.Cz });
+                if (stats != null) State.Stats.Add(stats);
 
                 if (found != null)
                 {
@@ -285,11 +453,14 @@ namespace RapidsExporter
                 }
 
                 MarkScanned(col.Cx, col.Cz);
-                if (State.DeleteScannedChunks)
+                if (State.DeleteScannedChunks && !Fast)
                 {
                     pendingDelete.Add((col.Cx, col.Cz));
                     QueueDeletableAround(col.Cx, col.Cz);
                 }
+
+                if (--regionRemaining[col.Region] == 0) OnRegionFinished(col.Region);
+                if (--blockRemaining[regionBlock[col.Region]] == 0) OnBlockFinished(regionBlock[col.Region]);
 
                 // Advance the contiguous watermark used for resuming.
                 finishedAboveWatermark.Add(col.Ordinal);
@@ -301,11 +472,83 @@ namespace RapidsExporter
             }
         }
 
-        // ---- Chunk deletion -------------------------------------------------------------------------
-        // Generating a column to "Done" needs its neighbours at earlier passes, which need theirs, and so
-        // on (about 4 columns out). A scanned column is therefore only deleted once every in-area column
-        // within that radius is scanned. Some deleted columns still get re-saved by neighbour generation
-        // that was in flight (mostly along map-region edges), so the final sweep deletes everything again.
+        // ---- Chunk/region cleanup --------------------------------------------------------------------
+        // Exact mode: generating a column to "Done" needs its neighbours at earlier passes, which need theirs,
+        // and so on (about 4 columns out). A scanned column is therefore only deleted once every in-area column
+        // within that radius is scanned. Neighbour generation that was still in flight re-saves a few of them,
+        // so whole regions are swept again (and their map region deleted) once they and all 8 neighbouring
+        // regions are finished. Fast mode only ever saves the anchor columns and their neighbourhood around
+        // the block's center corner, so a block is swept as soon as it is finished.
+
+        private const int AnchorSweepRadius = 8;
+
+        private void OnBlockFinished(int block)
+        {
+            if (!Fast || !anchors.Remove(block, out var anchor)) return;
+            if (State.DeleteScannedChunks)
+            {
+                QueueBlockCleanup(block);
+                // Regions deleted earlier can be re-saved while neighbouring chunks still held them; by now nothing does.
+                int earlier = block - RegionRedeleteLagBlocks;
+                if (earlier >= 0 && blockCleaned[earlier])
+                    foreach (var op in BlockCleanupOps(earlier)) if (op.Kind == OpKind.DeleteRegion) opQueue.Enqueue(op);
+            }
+            else foreach (var (cx, cz) in anchor.Columns) opQueue.Enqueue(new WorldOp(OpKind.UnloadColumn, cx, cz));
+        }
+
+        private const int RegionRedeleteLagBlocks = 4;
+
+        private IEnumerable<WorldOp> BlockCleanupOps(int block)
+        {
+            var (ccx, ccz) = BlockCenter(block);
+            for (int cz = ccz - AnchorSweepRadius; cz < ccz + AnchorSweepRadius; cz++)
+                for (int cx = ccx - AnchorSweepRadius; cx < ccx + AnchorSweepRadius; cx++)
+                    yield return new WorldOp(OpKind.DeleteColumn, cx, cz);
+            var (bx, bz) = blocks[block];
+            for (int dz = 0; dz < 2; dz++)
+                for (int dx = 0; dx < 2; dx++)
+                    yield return new WorldOp(OpKind.DeleteRegion, bx * 2 + dx, bz * 2 + dz);
+        }
+
+        private void QueueBlockCleanup(int block)
+        {
+            blockCleaned[block] = true;
+            foreach (var op in BlockCleanupOps(block)) opQueue.Enqueue(op);
+        }
+
+        private void OnRegionFinished(int region)
+        {
+            if (Fast || !State.DeleteScannedChunks) return;
+
+            var (rx, rz) = regions[region];
+            for (int dz = -1; dz <= 1; dz++)
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    if (!regionIndex.TryGetValue((rx + dx, rz + dz), out int q) || regionCleaned[q] || regionRemaining[q] != 0) continue;
+                    if (NeighbourRegionsFinished(q)) QueueRegionCleanup(q);
+                }
+        }
+
+        private bool NeighbourRegionsFinished(int region)
+        {
+            var (rx, rz) = regions[region];
+            for (int dz = -1; dz <= 1; dz++)
+                for (int dx = -1; dx <= 1; dx++)
+                    if (regionIndex.TryGetValue((rx + dx, rz + dz), out int n) && regionRemaining[n] != 0) return false;
+            return true;
+        }
+
+        private void QueueRegionCleanup(int region)
+        {
+            regionCleaned[region] = true;
+            var (rx, rz) = regions[region];
+            foreach (var c in RegionColumns(region))
+            {
+                pendingDelete.Remove((c.Cx, c.Cz));
+                opQueue.Enqueue(new WorldOp(OpKind.DeleteColumn, c.Cx, c.Cz));
+            }
+            opQueue.Enqueue(new WorldOp(OpKind.DeleteRegion, rx, rz));
+        }
 
         private void QueueDeletableAround(int cx, int cz)
         {
@@ -317,7 +560,7 @@ namespace RapidsExporter
                     if (pendingDelete.Contains(c) && NeighbourhoodScanned(c.Item1, c.Item2, r))
                     {
                         pendingDelete.Remove(c);
-                        deleteQueue.Enqueue(c);
+                        opQueue.Enqueue(new WorldOp(OpKind.DeleteColumn, c.Item1, c.Item2));
                     }
                 }
         }
@@ -332,32 +575,82 @@ namespace RapidsExporter
             return true;
         }
 
-        /// <summary>After the last column: every column of the area plus the ring of neighbour columns the server generated around it.</summary>
-        private IEnumerator<(int cx, int cz)> FinalSweep()
+        /// <summary>After the last column: release anchors, and in delete mode remove whatever is left (regions not swept yet, the ring of columns/regions generated around the area).</summary>
+        private IEnumerable<WorldOp> FinalSweep()
         {
-            pendingDelete.Clear();
-            int r = DeleteRadius + 1;
-            for (int cz = bounds.minCz - r; cz <= bounds.maxCz + r; cz++)
-                for (int cx = bounds.minCx - r; cx <= bounds.maxCx + r; cx++)
-                    yield return (cx, cz);
+            foreach (var a in anchors.Values)
+                foreach (var (cx, cz) in a.Columns) yield return new WorldOp(OpKind.UnloadColumn, cx, cz);
+            if (!State.DeleteScannedChunks) yield break;
+
+            if (Fast)
+            {
+                for (int b = 0; b < blocks.Count; b++)
+                    if (!blockCleaned[b]) foreach (var op in BlockCleanupOps(b)) yield return op;
+
+                // A fallback load generated that column's neighbourhood (about 5 columns out) to completion.
+                const int fr = 6;
+                foreach (var c in State.FallbackColumns)
+                    for (int cz = c[1] - fr; cz <= c[1] + fr; cz++)
+                        for (int cx = c[0] - fr; cx <= c[0] + fr; cx++)
+                            yield return new WorldOp(OpKind.DeleteColumn, cx, cz);
+            }
+            else
+            {
+                foreach (var c in pendingDelete.ToList()) yield return new WorldOp(OpKind.DeleteColumn, c.cx, c.cz);
+                for (int i = 0; i < regions.Count; i++)
+                {
+                    if (regionCleaned[i]) continue;
+                    foreach (var c in RegionColumns(i)) yield return new WorldOp(OpKind.DeleteColumn, c.Cx, c.Cz);
+                    yield return new WorldOp(OpKind.DeleteRegion, regions[i].rx, regions[i].rz);
+                }
+
+                int r = DeleteRadius + 1;
+                for (int cz = bounds.minCz - r; cz <= bounds.maxCz + r; cz++)
+                    for (int cx = bounds.minCx - r; cx <= bounds.maxCx + r; cx++)
+                    {
+                        bool inside = cx >= bounds.minCx && cx <= bounds.maxCx && cz >= bounds.minCz && cz <= bounds.maxCz;
+                        if (!inside) yield return new WorldOp(OpKind.DeleteColumn, cx, cz);
+                    }
+            }
+
+            // Map regions can be re-saved after deletion while neighbouring chunks still held them, so delete
+            // every region of the area (and a 2-region ring) once more now that nothing is loaded any more.
+            int rx0 = Util.FloorDiv(bounds.minCx, regionChunks) - 2, rx1 = Util.FloorDiv(bounds.maxCx, regionChunks) + 2;
+            int rz0 = Util.FloorDiv(bounds.minCz, regionChunks) - 2, rz1 = Util.FloorDiv(bounds.maxCz, regionChunks) + 2;
+            for (int rz = rz0; rz <= rz1; rz++)
+                for (int rx = rx0; rx <= rx1; rx++)
+                    yield return new WorldOp(OpKind.DeleteRegion, rx, rz);
         }
 
-        private void ProcessDeletes()
+        private void ProcessOps()
         {
             int budget = Math.Max(1, getConfig().MaxDeletesPerTick);
             if (sapi.WorldManager.ChunkDeletionsInQueue > budget * 10) return;
             while (budget-- > 0)
             {
-                (int cx, int cz) c;
-                if (deleteQueue.Count > 0) c = deleteQueue.Dequeue();
-                else if (sweep != null && !sweepDone && sweep.MoveNext()) c = sweep.Current;
+                WorldOp op;
+                if (opQueue.Count > 0) op = opQueue.Dequeue();
+                else if (sweep != null && !sweepDone && sweep.MoveNext()) op = sweep.Current;
                 else
                 {
                     if (sweep != null) sweepDone = true;
                     return;
                 }
-                sapi.WorldManager.DeleteChunkColumn(c.cx, c.cz);
-                columnsDeleted++;
+
+                switch (op.Kind)
+                {
+                    case OpKind.DeleteColumn:
+                        sapi.WorldManager.DeleteChunkColumn(op.X, op.Z);
+                        columnsDeleted++;
+                        break;
+                    case OpKind.DeleteRegion:
+                        sapi.WorldManager.DeleteMapRegion(op.X, op.Z);
+                        regionsDeleted++;
+                        break;
+                    case OpKind.UnloadColumn:
+                        sapi.WorldManager.UnloadChunkColumn(op.X, op.Z);
+                        break;
+                }
             }
         }
 
@@ -371,16 +664,17 @@ namespace RapidsExporter
         {
             sapi.Event.UnregisterGameTickListener(listenerId);
             listenerId = -1;
+            anchors.Clear();
             State.Finished = true;
             State.FinishedUtc = DateTime.UtcNow;
             SaveState();
             resultWriter?.Dispose();
             resultWriter = null;
             double secs = runClock.Elapsed.TotalSeconds;
-            Notify($"Scan finished: {State.TotalColumns} columns, {Results.Count} rapids, {State.FailedColumns.Count} failed, {secs:F0}s this run. Writing export...");
+            Notify($"Scan finished: {State.TotalColumns} columns, {Results.Count} rapids, {State.FailedColumns.Count} failed, {secs:F0}s this run; {State.Stats}. Writing export...");
             sapi.Event.EnqueueMainThreadTask(() =>
             {
-                string path = RapidsExport.Write(sapi, getConfig(), this);
+                string path = RapidsExport.Write(sapi, getConfig(), this, 0f);
                 Notify($"Exported {Results.Count} rapids to {path}");
             }, "rapidsexporter-export");
         }
@@ -419,44 +713,55 @@ namespace RapidsExporter
 
         // ---- Area enumeration -----------------------------------------------------------------------
 
-        public readonly record struct ColumnRef(int Cx, int Cz, long Ordinal);
+        public readonly record struct ColumnRef(int Cx, int Cz, int Region, long Ordinal);
 
-        /// <summary>
-        /// Deterministic column order: map regions sorted by ring distance from the center region
-        /// (then angle), and row-major columns inside each region, clipped to the area. Spiralling
-        /// out means a partial scan always covers a contiguous area around the center.
-        /// </summary>
-        public IEnumerable<ColumnRef> EnumerateColumns()
+        /// <summary>Map regions intersecting the area, sorted by ring distance from the center region, then angle.</summary>
+        private List<(int rx, int rz)> SortedRegions()
         {
             var b = bounds;
-            int regionChunks = sapi.WorldManager.RegionSize / ChunkSize;
             int rx0 = Util.FloorDiv(b.minCx, regionChunks), rx1 = Util.FloorDiv(b.maxCx, regionChunks);
             int rz0 = Util.FloorDiv(b.minCz, regionChunks), rz1 = Util.FloorDiv(b.maxCz, regionChunks);
             int crx = Util.FloorDiv(Util.FloorDiv(State.CenterX, ChunkSize), regionChunks);
             int crz = Util.FloorDiv(Util.FloorDiv(State.CenterZ, ChunkSize), regionChunks);
+            int cbxCenter = Util.FloorDiv(crx, 2), cbzCenter = Util.FloorDiv(crz, 2);
 
-            var regions = new List<(int rx, int rz)>();
+            var list = new List<(int rx, int rz)>();
             for (int rz = rz0; rz <= rz1; rz++)
                 for (int rx = rx0; rx <= rx1; rx++)
-                    regions.Add((rx, rz));
+                    list.Add((rx, rz));
 
-            regions.Sort((a, c) =>
+            list.Sort((a, c) =>
             {
-                int ra = Math.Max(Math.Abs(a.rx - crx), Math.Abs(a.rz - crz));
-                int rc = Math.Max(Math.Abs(c.rx - crx), Math.Abs(c.rz - crz));
+                // Spiral over 2x2 region blocks, then a fixed order inside each block.
+                int abx = Util.FloorDiv(a.rx, 2), abz = Util.FloorDiv(a.rz, 2), cbx = Util.FloorDiv(c.rx, 2), cbz = Util.FloorDiv(c.rz, 2);
+                int ra = Math.Max(Math.Abs(abx - cbxCenter), Math.Abs(abz - cbzCenter));
+                int rc = Math.Max(Math.Abs(cbx - cbxCenter), Math.Abs(cbz - cbzCenter));
                 if (ra != rc) return ra.CompareTo(rc);
-                int cmp = Math.Atan2(a.rz - crz, a.rx - crx).CompareTo(Math.Atan2(c.rz - crz, c.rx - crx));
-                return cmp != 0 ? cmp : (a.rz != c.rz ? a.rz.CompareTo(c.rz) : a.rx.CompareTo(c.rx));
+                if (abx != cbx || abz != cbz)
+                {
+                    int cmp = Math.Atan2(abz - cbzCenter, abx - cbxCenter).CompareTo(Math.Atan2(cbz - cbzCenter, cbx - cbxCenter));
+                    return cmp != 0 ? cmp : (abz != cbz ? abz.CompareTo(cbz) : abx.CompareTo(cbx));
+                }
+                return a.rz != c.rz ? a.rz.CompareTo(c.rz) : a.rx.CompareTo(c.rx);
             });
+            return list;
+        }
 
-            foreach (var (rx, rz) in regions)
-            {
-                int cz0 = Math.Max(b.minCz, rz * regionChunks), cz1 = Math.Min(b.maxCz, rz * regionChunks + regionChunks - 1);
-                int cx0 = Math.Max(b.minCx, rx * regionChunks), cx1 = Math.Min(b.maxCx, rx * regionChunks + regionChunks - 1);
-                for (int cz = cz0; cz <= cz1; cz++)
-                    for (int cx = cx0; cx <= cx1; cx++)
-                        yield return new ColumnRef(cx, cz, -1);
-            }
+        private IEnumerable<ColumnRef> RegionColumns(int region)
+        {
+            var (rx, rz) = regions[region];
+            int cz0 = Math.Max(bounds.minCz, rz * regionChunks), cz1 = Math.Min(bounds.maxCz, rz * regionChunks + regionChunks - 1);
+            int cx0 = Math.Max(bounds.minCx, rx * regionChunks), cx1 = Math.Min(bounds.maxCx, rx * regionChunks + regionChunks - 1);
+            for (int cz = cz0; cz <= cz1; cz++)
+                for (int cx = cx0; cx <= cx1; cx++)
+                    yield return new ColumnRef(cx, cz, region, -1);
+        }
+
+        /// <summary>Deterministic column order (used for resuming): region by region, row-major inside each region.</summary>
+        public IEnumerable<ColumnRef> EnumerateColumns()
+        {
+            for (int i = 0; i < regions.Count; i++)
+                foreach (var c in RegionColumns(i)) yield return c;
         }
 
         public static (int minCx, int minCz, int maxCx, int maxCz) Bounds(int centerX, int centerZ, int radius)
