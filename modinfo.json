@@ -1,0 +1,12 @@
+{
+  "type": "code",
+  "modid": "rapidsexporter",
+  "name": "Rapids Exporter",
+  "authors": ["vintagecreeper"],
+  "description": "Server commands to find every worldgen rapid-water source (mountain-side rapids) in an area by generating/loading chunks, and export them as JSON for a webmap.",
+  "version": "0.1.0",
+  "side": "Server",
+  "dependencies": {
+    "game": "1.22.0"
+  }
+}
