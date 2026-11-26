@@ -4,7 +4,7 @@
   "name": "Rapids Exporter",
   "authors": ["vintagecreeper"],
   "description": "Server commands to find every worldgen rapid (rapid-water source) in an area, by full generation (exact) or terrain-only generation plus a replay of the rapid generator (fast), with per-rapid likelihoods, exported as JSON for a webmap.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "side": "Server",
   "dependencies": {
     "game": "1.22.0"

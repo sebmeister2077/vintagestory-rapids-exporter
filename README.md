@@ -70,6 +70,7 @@ A square of radius R blocks has `(2R/32)²` chunk columns.
 | --- | --- | --- | --- |
 | 10 000 | 0.39 M | ~3 h | ~7 h |
 | 20 000 | 1.56 M | ~11 h | ~1.1 days |
+| 40 000 | 6.25 M | ~1.8 days | ~4.5 days |
 | 50 000 | 9.8 M | ~2.8 days | ~7 days |
 | 100 000 | 39 M | ~11 days | ~28 days |
 
@@ -191,5 +192,27 @@ Files are written to `ModData/rapidsexporter/<savegame-id>/`:
 dotnet build -c Release
 ```
 
-The build expects the game in `%APPDATA%\Vintagestory`. It produces
-`artifacts/RapidsExporter-Release.zip`.
+The build expects the game in `%APPDATA%\Vintagestory`. The csproj automates packaging and
+deployment:
+
+- The mod version comes from `"version"` in `modinfo.json`. That is the only place it is defined;
+  the DLL's assembly version is set from it.
+- Every build creates `artifacts/RapidsExporter-<version>.zip`. Debug builds produce
+  `…-<version>-Debug.zip` instead.
+- Release builds also copy the zip into the game's Mods folder,
+  `%APPDATA%\VintagestoryData\Mods`, and remove older `RapidsExporter-*.zip` files there first.
+  - Use `-p:DeployMod=false` to skip the copy.
+  - Use `-p:ModsDir=<path>` to deploy somewhere else.
+- `-p:BumpVersion=patch|minor|major` increments the version in `modinfo.json` before building.
+
+### Releasing a change
+
+**Every change to the mod must bump the version, package the mod and deploy it.** One command does
+all three:
+
+```
+dotnet build -c Release -p:BumpVersion=patch
+```
+
+Use `minor` for new features or changed output/commands, and `major` for breaking changes. Then
+commit the changes together with the updated `modinfo.json`.

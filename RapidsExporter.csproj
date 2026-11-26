@@ -1,5 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+    <!--
+      Versioning / packaging / deployment (see README "Releasing a change"):
+      - modinfo.json "version" is the single source of truth for the mod version.
+      - Every build zips the mod to artifacts\RapidsExporter-<version>.zip.
+      - Release builds also copy that zip into the game's Mods folder (ModsDir), replacing older
+        RapidsExporter-*.zip files there. Disable with -p:DeployMod=false.
+      - -p:BumpVersion=patch|minor|major increments the version in modinfo.json before building.
+    -->
+
     <PropertyGroup>
         <TargetFramework>net10.0</TargetFramework>
         <AssemblyName>RapidsExporter</AssemblyName>
@@ -9,8 +18,11 @@
         <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
         <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
         <VsDir>$(AppData)\Vintagestory</VsDir>
+        <ModsDir Condition="'$(ModsDir)' == ''">$(AppData)\VintagestoryData\Mods</ModsDir>
+        <DeployMod Condition="'$(DeployMod)' == '' and '$(Configuration)' == 'Release'">true</DeployMod>
+        <ModInfoPath>$(MSBuildProjectDirectory)\modinfo.json</ModInfoPath>
+        <VersionPattern>"version"\s*:\s*"(\d+)\.(\d+)\.(\d+)"</VersionPattern>
         <PackageOutputDir>$(MSBuildProjectDirectory)\artifacts\package\$(Configuration)</PackageOutputDir>
-        <PackageZipPath>$(MSBuildProjectDirectory)\artifacts\$(AssemblyName)-$(Configuration).zip</PackageZipPath>
     </PropertyGroup>
 
     <ItemGroup>
@@ -34,23 +46,66 @@
         </None>
     </ItemGroup>
 
+    <Target Name="BumpModVersion" BeforeTargets="ReadModVersion" Condition="'$(BumpVersion)' != ''">
+        <Error Condition="'$(BumpVersion)' != 'patch' and '$(BumpVersion)' != 'minor' and '$(BumpVersion)' != 'major'"
+            Text="BumpVersion must be patch, minor or major (got '$(BumpVersion)')." />
+        <PropertyGroup>
+            <_ModInfo>$([System.IO.File]::ReadAllText('$(ModInfoPath)'))</_ModInfo>
+            <_Match>$([System.Text.RegularExpressions.Regex]::Match('$(_ModInfo)', '$(VersionPattern)'))</_Match>
+            <_Major>$([System.Text.RegularExpressions.Regex]::Match('$(_ModInfo)', '$(VersionPattern)').Groups[1].Value)</_Major>
+            <_Minor>$([System.Text.RegularExpressions.Regex]::Match('$(_ModInfo)', '$(VersionPattern)').Groups[2].Value)</_Minor>
+            <_Patch>$([System.Text.RegularExpressions.Regex]::Match('$(_ModInfo)', '$(VersionPattern)').Groups[3].Value)</_Patch>
+            <_Major Condition="'$(BumpVersion)' == 'major'">$([MSBuild]::Add($(_Major), 1))</_Major>
+            <_Minor Condition="'$(BumpVersion)' == 'major'">0</_Minor>
+            <_Minor Condition="'$(BumpVersion)' == 'minor'">$([MSBuild]::Add($(_Minor), 1))</_Minor>
+            <_Patch Condition="'$(BumpVersion)' == 'major' or '$(BumpVersion)' == 'minor'">0</_Patch>
+            <_Patch Condition="'$(BumpVersion)' == 'patch'">$([MSBuild]::Add($(_Patch), 1))</_Patch>
+            <_NewModInfo>$([System.Text.RegularExpressions.Regex]::Replace('$(_ModInfo)', '$(VersionPattern)', '"version": "$(_Major).$(_Minor).$(_Patch)"'))</_NewModInfo>
+        </PropertyGroup>
+        <Error Condition="'$(_Match)' == ''" Text="No &quot;version&quot;: &quot;x.y.z&quot; found in $(ModInfoPath)." />
+        <WriteLinesToFile File="$(ModInfoPath)" Lines="$(_NewModInfo)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+        <Message Importance="high" Text="Bumped mod version to $(_Major).$(_Minor).$(_Patch)" />
+    </Target>
+
+    <Target Name="ReadModVersion" BeforeTargets="BeforeBuild">
+        <PropertyGroup>
+            <ModVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(ModInfoPath)')), '$(VersionPattern)').Result('$1.$2.$3'))</ModVersion>
+            <Version>$(ModVersion)</Version>
+            <AssemblyVersion>$(ModVersion)</AssemblyVersion>
+            <FileVersion>$(ModVersion)</FileVersion>
+            <InformationalVersion>$(ModVersion)</InformationalVersion>
+            <PackageZipPath>$(MSBuildProjectDirectory)\artifacts\$(AssemblyName)-$(ModVersion).zip</PackageZipPath>
+            <PackageZipPath Condition="'$(Configuration)' != 'Release'">$(MSBuildProjectDirectory)\artifacts\$(AssemblyName)-$(ModVersion)-$(Configuration).zip</PackageZipPath>
+        </PropertyGroup>
+        <Error Condition="'$(ModVersion)' == ''" Text="No &quot;version&quot;: &quot;x.y.z&quot; found in $(ModInfoPath)." />
+    </Target>
+
     <Target Name="PackageMod" AfterTargets="Build"
         Condition="'$(DesignTimeBuild)' != 'true' and '$(TargetPath)' != '' and Exists('$(TargetPath)')">
         <ItemGroup>
             <PackageFiles Include="$(TargetPath)" />
-            <PackageFiles Include="$(MSBuildProjectDirectory)\modinfo.json" />
+            <PackageFiles Include="$(ModInfoPath)" />
             <PackageFiles Include="$(MSBuildProjectDirectory)\LICENSE" />
         </ItemGroup>
 
         <RemoveDir Directories="$(PackageOutputDir)" />
         <MakeDir Directories="$(PackageOutputDir)" />
-        <Copy SourceFiles="@(PackageFiles)" DestinationFolder="$(PackageOutputDir)"
-            SkipUnchangedFiles="true" />
+        <Copy SourceFiles="@(PackageFiles)" DestinationFolder="$(PackageOutputDir)" />
         <Delete Files="$(PackageZipPath)" ContinueOnError="true" />
-        <ZipDirectory SourceDirectory="$(PackageOutputDir)" DestinationFile="$(PackageZipPath)"
-            Overwrite="true" />
+        <ZipDirectory SourceDirectory="$(PackageOutputDir)" DestinationFile="$(PackageZipPath)" Overwrite="true" />
 
         <Message Importance="high" Text="Created mod package: $(PackageZipPath)" />
+    </Target>
+
+    <Target Name="DeployMod" AfterTargets="PackageMod"
+        Condition="'$(DesignTimeBuild)' != 'true' and '$(DeployMod)' == 'true' and Exists('$(PackageZipPath)')">
+        <ItemGroup>
+            <_OldModZips Include="$(ModsDir)\$(AssemblyName)-*.zip" />
+        </ItemGroup>
+        <MakeDir Directories="$(ModsDir)" />
+        <Delete Files="@(_OldModZips)" />
+        <Copy SourceFiles="$(PackageZipPath)" DestinationFolder="$(ModsDir)" />
+        <Message Importance="high" Text="Deployed $(AssemblyName)-$(ModVersion).zip to $(ModsDir)" />
     </Target>
 
 </Project>
