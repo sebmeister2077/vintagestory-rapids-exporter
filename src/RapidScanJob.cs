@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using Newtonsoft.Json;
+using RapidsExporter.Noise;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 using Vintagestory.API.Server;
@@ -101,16 +102,22 @@ namespace RapidsExporter
 
         private bool Fast => State.Mode == ScanMode.Fast;
 
+        private bool NoiseMode => State.Mode == ScanMode.Noise;
+
+        private NoiseTerrain? noiseTerrain;
+        private readonly Func<NoiseTerrain> getNoiseTerrain;
+
         private int DeleteRadius => Math.Max(1, getConfig().DeleteNeighbourRadius);
 
         private string StatePath => Path.Combine(folder, "job.json");
         private string ResultsPath => Path.Combine(folder, "rapids.jsonl");
 
-        public RapidScanJob(ICoreServerAPI sapi, ILogger log, Func<RapidsExporterConfig> getConfig, string folder, ScanJobState state)
+        public RapidScanJob(ICoreServerAPI sapi, ILogger log, Func<RapidsExporterConfig> getConfig, Func<NoiseTerrain> getNoiseTerrain, string folder, ScanJobState state)
         {
             this.sapi = sapi;
             this.log = log;
             this.getConfig = getConfig;
+            this.getNoiseTerrain = getNoiseTerrain;
             this.folder = folder;
             State = state;
             analyzer = new ColumnAnalyzer(sapi);
@@ -156,9 +163,10 @@ namespace RapidsExporter
         public void Start(IServerPlayer? caller)
         {
             if (Running || State.Finished) return;
+            if (NoiseMode) noiseTerrain ??= getNoiseTerrain();
             this.caller = caller;
 
-            if (!Fast && analyzer.RapidSourceBlockTypes == 0)
+            if (State.Mode == ScanMode.Exact && analyzer.RapidSourceBlockTypes == 0)
                 Notify("WARNING: no 'rapidwater-still-*' block types are registered; nothing can be found.");
 
             runId++;
@@ -204,6 +212,124 @@ namespace RapidsExporter
 
             listenerId = sapi.Event.RegisterGameTickListener(_ => OnTick(), TickMs);
             Notify($"Scanning {State.TotalColumns - skip} of {State.TotalColumns} chunk columns in {regions.Count} regions (mode={State.Mode}, concurrency={State.Concurrency}, center={State.CenterX},{State.CenterZ}, radius={State.RadiusBlocks}, deleteScannedChunks={State.DeleteScannedChunks}). Use /rapids status.");
+
+            if (NoiseMode) StartNoiseWorkers();
+        }
+
+        // ---- Noise mode: own worker threads, no chunks involved -------------------------------------
+
+        private void StartNoiseWorkers()
+        {
+            int myRun = runId;
+            for (int i = 0; i < State.Concurrency; i++)
+            {
+                new System.Threading.Thread(() => NoiseWorker(myRun))
+                {
+                    IsBackground = true,
+                    Name = "rapidsexporter-noise-" + i,
+                    Priority = System.Threading.ThreadPriority.BelowNormal
+                }.Start();
+            }
+        }
+
+        private void NoiseWorker(int myRun)
+        {
+            while (true)
+            {
+                ColumnRef col;
+                lock (sync)
+                {
+                    if (myRun != runId || enumerationDone || cursor == null) return;
+                    if (!cursor.MoveNext())
+                    {
+                        enumerationDone = true;
+                        return;
+                    }
+                    col = cursor.Current with { Ordinal = nextOrdinal++ };
+                    outstanding[col.Ordinal] = (col, runClock.ElapsedMilliseconds, false);
+                }
+
+                List<RapidSource>? found = null;
+                var stats = new ReplayStats();
+                bool failed = false;
+                try
+                {
+                    found = analyzer.AnalyzeNoise(noiseTerrain!, col.Cx, col.Cz, stats);
+                }
+                catch (Exception e)
+                {
+                    failed = true;
+                    log.Error("[rapids] Noise analysis of column {0},{1} failed: {2}", col.Cx, col.Cz, e);
+                }
+
+                if (!failed && found!.Count > 0 && getConfig().NoiseVerifyCandidates)
+                {
+                    // Caves, soil and tall grass are not in the noise terrain; let the server generate this chunk's
+                    // Terrain pass in memory and decide with the real blocks (same as fast mode).
+                    lock (sync)
+                    {
+                        if (myRun != runId) return;
+                        outstanding[col.Ordinal] = (col, long.MaxValue / 4, false);
+                        verifyQueue.Enqueue(new VerifyItem(col, found, stats));
+                    }
+                    while (verifyQueue.Count > MaxVerifyBacklog && myRun == runId) System.Threading.Thread.Sleep(20);
+                    continue;
+                }
+                Complete(myRun, col, found, stats, failed);
+            }
+        }
+
+        private const int MaxVerifyBacklog = 256;
+
+        private sealed record VerifyItem(ColumnRef Col, List<RapidSource> NoiseFound, ReplayStats NoiseStats);
+
+        private readonly System.Collections.Concurrent.ConcurrentQueue<VerifyItem> verifyQueue = new();
+        private readonly Dictionary<long, VerifyItem> verifyInFlight = new();
+
+        /// <summary>Main thread (tick).</summary>
+        private void DispatchVerifyPeeks()
+        {
+            int limit = Math.Max(1, getConfig().NoiseVerifyConcurrency);
+            while (verifyInFlight.Count < limit && verifyQueue.TryDequeue(out var item))
+            {
+                var col = item.Col;
+                verifyInFlight[col.Ordinal] = item;
+                outstanding[col.Ordinal] = (col, runClock.ElapsedMilliseconds, true);
+                int myRun = runId;
+                sapi.WorldManager.PeekChunkColumn(col.Cx, col.Cz, new ChunkPeekOptions
+                {
+                    UntilPass = EnumWorldGenPass.Terrain,
+                    OnGenerated = columns =>
+                    {
+                        lock (sync)
+                        {
+                            if (myRun != runId || !verifyInFlight.Remove(col.Ordinal)) return;
+                        }
+                        var stats = item.NoiseStats;
+                        List<RapidSource> found;
+                        try
+                        {
+                            if (columns == null || !columns.TryGetValue(new Vec2i(col.Cx, col.Cz), out var chunks) || chunks == null)
+                                throw new InvalidOperationException("peek returned no chunks");
+                            var verifyStats = new ReplayStats();
+                            found = analyzer.AnalyzeTerrainOnly(chunks, col.Cx, col.Cz, verifyStats);
+                            var noiseKeys = item.NoiseFound.Select(r => r.Key).ToHashSet();
+                            var realKeys = found.Select(r => r.Key).ToHashSet();
+                            stats.Verified++;
+                            stats.VerifyRejected += noiseKeys.Count(k => !realKeys.Contains(k));
+                            stats.VerifyAdded += realKeys.Count(k => !noiseKeys.Contains(k));
+                            stats.Predicted += found.Count - item.NoiseFound.Count;
+                        }
+                        catch (Exception e)
+                        {
+                            log.Warning("[rapids] Verifying column {0},{1} failed, keeping the noise result: {2}", col.Cx, col.Cz, e.Message);
+                            found = item.NoiseFound;
+                            stats.PeekFallbacks++;
+                        }
+                        Complete(myRun, col, found, stats, failed: false);
+                    }
+                });
+            }
         }
 
         /// <summary>Stops dispatching; in-flight results arriving later are ignored. Progress is kept.</summary>
@@ -216,6 +342,8 @@ namespace RapidsExporter
             {
                 runId++;
                 outstanding.Clear();
+                verifyQueue.Clear();
+                verifyInFlight.Clear();
                 finishedAboveWatermark.Clear();
                 foreach (var a in anchors.Values)
                     foreach (var (cx, cz) in a.Columns) sapi.WorldManager.UnloadChunkColumn(cx, cz);
@@ -252,6 +380,7 @@ namespace RapidsExporter
         private void OnTick()
         {
             var timedOut = new List<ColumnRef>();
+            var noiseFallbacks = new List<VerifyItem>();
             lock (sync)
             {
                 long now = runClock.ElapsedMilliseconds;
@@ -263,10 +392,16 @@ namespace RapidsExporter
                     if (kv.Value.peek && now - kv.Value.dispatchedMs > peekTimeoutMs) fallbacks.Add(kv.Value.col);
                     else if (now - kv.Value.dispatchedMs > timeoutMs) timedOut.Add(kv.Value.col);
                 }
-                // The server occasionally drops peeks (seen next to freshly generated anchor columns): load the
-                // column normally instead, which also gives the exact result for it.
                 foreach (var col in fallbacks)
                 {
+                    if (NoiseMode)
+                    {
+                        // Unanswered verification peek: keep the noise result rather than generating and saving the chunk.
+                        if (verifyInFlight.Remove(col.Ordinal, out var item)) noiseFallbacks.Add(item);
+                        continue;
+                    }
+                    // The server occasionally drops peeks (seen next to freshly generated anchor columns): load the
+                    // column normally instead, which also gives the exact result for it.
                     State.Stats.PeekFallbacks++;
                     State.FallbackColumns.Add(new[] { col.Cx, col.Cz });
                     DispatchLoad(col);
@@ -279,6 +414,12 @@ namespace RapidsExporter
                         a.TimedOut = true;
                     }
                 }
+            }
+            foreach (var item in noiseFallbacks)
+            {
+                log.Warning("[rapids] Verification peek of column {0},{1} unanswered; keeping the noise result.", item.Col.Cx, item.Col.Cz);
+                item.NoiseStats.PeekFallbacks++;
+                Complete(runId, item.Col, item.NoiseFound, item.NoiseStats, failed: false);
             }
             foreach (var col in timedOut)
             {
@@ -323,6 +464,11 @@ namespace RapidsExporter
 
         private void DispatchMore()
         {
+            if (NoiseMode)
+            {
+                DispatchVerifyPeeks();
+                return;
+            }
             while (outstanding.Count < State.Concurrency)
             {
                 if (pending == null)

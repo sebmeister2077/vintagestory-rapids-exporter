@@ -49,6 +49,7 @@ from 0.03 to 0.96.
 | --- | --- | --- | --- |
 | `exact` | Full generation of every column. It finds the real rapid blocks and annotates them with the replay. It also lists order-dependent rapids this world did not roll but would have placed (`generated: false`). | ~15-18 columns/s | Exact; the replay is self-checked against the real blocks. |
 | `fast` | Generates only the Terrain pass of each column, in memory, and replays the rapid generator on it. The later passes (structures, lakes, trees, story locations) are not generated, so it is approximate. | ~40-45 columns/s | 98 % recall, ~87 % precision vs `exact`. Likelihoods are identical. |
+| `noise` | **No chunks at all.** Terrain height is computed per column straight from the seed on all CPU cores, and the rapid generator is replayed on it. The ~0.6 % of chunks where a rapid is predicted are then checked with one in-memory Terrain-pass peek. | ~1 000-1 300 columns/s | Same result as `fast` (~0.2 % fewer). Likelihoods are identical. |
 
 Validation, seed `1826456631`, 4 096 × 4 096 blocks:
 
@@ -61,33 +62,99 @@ Validation, seed `1826456631`, 4 096 × 4 096 blocks:
 - **Fast mode:**
   - Found 65 of exact mode's 66 rapids and added 10 false positives.
   - Repeated runs give identical results.
+- **Noise mode:**
+  - Gave exactly the same 75 rapids, outflows and likelihoods as fast mode, in 22 s instead of
+    about 7 min.
+  - On a 10 000-block radius (392 k columns, 7.3 min), verification peeks found only 3 rapids the
+    noise terrain had missed (~0.2 %).
+
+### How noise mode works
+
+Vanilla terrain comes from GenTerra, which computes every block column independently from:
+
+- the region's 2D maps (landform, upheaval, ocean, climate), and
+- the seed's 3D terrain noise.
+
+The mod contains a line-by-line port of GenTerra's column loop. It uses the game's own noise
+objects and a private copy of the map generators, with the same seed, world config and forced
+story-location landforms. So nothing is generated, loaded or saved. `/rapids verifynoise` checks
+this against chunks the server really generated. In testing:
+
+- 16/16 region maps were bit-identical.
+- 99.1 % of column heights were exact.
+
+The rest are places where caves open the surface, shores were raised, or lakes or structures
+changed the ground.
+
+Before replaying, each chunk is checked cheaply from the climate map (too cold means no springs)
+and from its landforms' maximum possible height. Rapid sources need terrain at y ≥ 133, so flat
+land and ocean are skipped without computing any terrain. The replay then needs only a few dozen
+column heights per chunk.
+
+The noise terrain has no caves, soil or tall grass. Tall grass at a tunnel exit blocks a rapid,
+and it explained all 26 differences found in testing. So every chunk with a predicted rapid gets
+one in-memory Terrain-pass peek (nothing is saved), and the real blocks decide, exactly like fast
+mode.
+
+- Set `"NoiseVerifyCandidates": false` to skip the peeks. That is about 30 % faster, but about
+  35 % of the predictions are false positives (mostly tall grass).
+- Peeks are the bottleneck at about 5-6/s.
+
+The landform generator keeps scratch data in a shared static field, which isn't safe when map
+regions are generated on two threads at once. The mod therefore installs a small Harmony patch on
+`NoiseLandforms.GetParentLandformIndexAt`. The patched method computes exactly the same result,
+but keeps that scratch data per thread.
 
 ### Time estimates
 
 A square of radius R blocks has `(2R/32)²` chunk columns.
 
-| Radius | Columns | fast (~40/s) | exact (~16/s) |
-| --- | --- | --- | --- |
-| 10 000 | 0.39 M | ~3 h | ~7 h |
-| 20 000 | 1.56 M | ~11 h | ~1.1 days |
-| 40 000 | 6.25 M | ~1.8 days | ~4.5 days |
-| 50 000 | 9.8 M | ~2.8 days | ~7 days |
-| 100 000 | 39 M | ~11 days | ~28 days |
+| Radius | Columns | noise (~1 000/s) | fast (~40/s) | exact (~16/s) |
+| --- | --- | --- | --- | --- |
+| 10 000 | 0.39 M | ~7 min | ~3 h | ~7 h |
+| 20 000 | 1.56 M | ~26 min | ~11 h | ~1.1 days |
+| 40 000 | 6.25 M | ~1.7 h | ~1.8 days | ~4.5 days |
+| 50 000 | 9.8 M | ~2.7 h | ~2.8 days | ~7 days |
+| 100 000 | 39 M | ~11 h | ~11 days | ~28 days |
 
-World generation in one server is effectively single-threaded, and raising `concurrency` past 16
-doesn't help. To use more CPU cores, run **several servers in parallel**, each on its own copy of
-the throwaway world with the same seed. Give each one a different sub-square using the
-`center-x center-z` arguments. For example, 100 000 radius = four 50 000-radius squares centred at
-spawn ± 50 000. That is about 3 days in fast mode on 4 cores. Merge the exported `features` lists
-afterwards.
+Noise speed depends on the CPU core count and on terrain: mountains give more candidates, flat land
+gets skipped.
+
+For `fast`/`exact`, world generation in one server is effectively single-threaded, and raising
+`concurrency` past 16 doesn't help. To use more CPU cores with those modes, run **several servers
+in parallel**:
+
+- Give each server its own copy of the throwaway world, with the same seed.
+- Give each one a different sub-square using the `center-x center-z` arguments.
+- Merge the exported `features` lists afterwards.
 
 Scans are resumable: `/rapids stop`, then restart the server and run `/rapids resume`. Progress is
 saved every 10 s.
 
+## Height map export
+
+`/rapids heightmap [half-size-blocks=100000] [output-px=4000] [center-x center-z]` exports the
+terrain height map computed from the seed, the same terrain noise mode uses. No chunks are
+generated. Output goes to `ModData/rapidsexporter/<savegame-id>/heightmap_<timestamp>/`:
+
+- `….png`: a color map (water by depth, land by height, with NW hillshading).
+- `….raw.png`: the exact height, `height = R*256 + G` (Y of the highest solid terrain block).
+- `….world.json`: the georeference (`originBlockX/Z`, `originRel`, `blocksPerPixelX/Z`, size,
+  `seaLevel`, `worldSpawn`), the same layout as the temporal-stability exporter.
+
+Each pixel samples the block under its center.
+
+Speed is about 125 map regions/s; a 100 000 half-size is about 153 k regions, about 20 min. Not
+included: caves opening the surface, shore raising below sea level, lakes and structures (see
+`verifynoise` for how close it is).
+
 ## Disk usage and `delete`
 
-Generated chunks cost about 50 KB per column in the save. Use `delete` in a **throwaway** world.
-The server first asks you to repeat the command to confirm.
+`noise` mode and `/rapids heightmap` never write chunks or map regions, so `delete` is not needed
+(and not accepted) for them. They are safe to run in a real world.
+
+Generated chunks cost about 50 KB per column in the save. For `exact`/`fast`, use `delete` in a
+**throwaway** world. The server first asks you to repeat the command to confirm.
 
 - **exact:** scanned columns are deleted once all columns within 4 chunks are scanned too. Worldgen
   depends on neighbours that far out. Whole regions, including their map region, are swept again
@@ -104,8 +171,9 @@ file, but freed space is reused.
 ## Recommended workflow (for a server you don't run, e.g. TOPS)
 
 1. Get the seed (for example with `extract-VS-seed`) and the server's world settings.
-2. Create a new **throwaway** world with the same seed, world settings and game version. Install
-   any worldgen mods the server uses. A dedicated server or singleplayer both work.
+2. Create a new world with the same seed, world settings and game version. Install any worldgen
+   mods the server uses. Singleplayer or a dedicated server both work. Noise mode doesn't modify
+   the world, so it needn't be a throwaway world.
 3. Edit `ModConfig/rapidsexporter.json` (created on first start) so the `rel` coordinates match the
    server:
 
@@ -115,15 +183,20 @@ file, but freed space is reused.
      "SpawnX": 511997, "SpawnY": 123, "SpawnZ": 512000,
      "RequestTimeoutSeconds": 300,
      "PeekTimeoutSeconds": 20,
+     "NoiseVerifyCandidates": true,
+     "NoiseVerifyConcurrency": 8,
      "DeleteNeighbourRadius": 4,
      "MaxDeletesPerTick": 200
    }
    ```
 
-4. Run `/rapids scan 100000 fast delete 16` and enter it twice to confirm the deletion. Follow
-   progress with `/rapids status`.
-5. Use `rapids_latest.json`. Alternatively, run `/rapids export 0.5` to get only rapids with
+4. Optionally run `/rapids verifynoise`. Region maps should report all identical, height-bound
+   violations should be 0, and about 99 % of heights should be exact.
+5. Run `/rapids scan 40000 noise` and follow progress with `/rapids status`. This uses all cores
+   except 2; pass a `concurrency` value to change that.
+6. Use `rapids_latest.json`. Alternatively, run `/rapids export 0.5` to get only rapids with
    likelihood ≥ 0.5.
+7. Run `/rapids heightmap 100000 4000` for the height map.
 
 Caveats:
 
@@ -138,11 +211,13 @@ and land claims are reported in `claimed` / `owner`.
 
 | Command | Description |
 | --- | --- |
-| `/rapids scan [radius-blocks=2048] [exact\|fast] [keep\|delete] [concurrency=8] [center-x center-z]` | Start a scan. The center is in absolute block coords and defaults to world spawn. |
+| `/rapids scan [radius-blocks=2048] [exact\|fast\|noise] [keep\|delete] [concurrency=0] [center-x center-z]` | Start a scan. The center is in absolute block coords and defaults to world spawn. `concurrency=0` picks automatically: 8 for exact/fast, CPU cores − 2 for noise. |
 | `/rapids status` | Progress, rate, ETA, rapids, deletions, and replay statistics. |
 | `/rapids stop` / `/rapids resume` | Pause and continue (also works across restarts). |
 | `/rapids export [min-likelihood=0]` | Write results; this also happens automatically when a scan finishes. Filtered exports get a `_min<value>` suffix. |
 | `/rapids reset` | Discard the saved scan state and results (exported files are kept). |
+| `/rapids heightmap [half-size-blocks=100000] [output-px=4000] [center-x center-z]` | Export the seed-computed terrain height map (PNG + raw PNG + world.json). |
+| `/rapids verifynoise` | Compare the seed-computed terrain with the loaded (really generated) map regions and chunks. Run this after game updates. |
 
 ## Output
 
@@ -184,7 +259,8 @@ Files are written to `ModData/rapidsexporter/<savegame-id>/`:
   blocks from the source in that direction and run downhill. Existing webmap entries such as
   `rapidwater-n-7` are flowing blocks, so match them to sources by proximity.
 - `generated` is true if the block exists in the scanned world. It is false for rapids that were
-  only predicted by the replay: in fast mode, or for order-dependent rapids this world didn't roll.
+  only predicted by the replay: in fast/noise mode, or for order-dependent rapids this world didn't
+  roll.
 
 ## Building
 

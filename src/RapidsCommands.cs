@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using RapidsExporter.Noise;
 using Vintagestory.API.Common;
 using Vintagestory.API.Server;
 
@@ -14,6 +15,8 @@ namespace RapidsExporter
         private readonly ILogger log;
         private RapidsExporterConfig config = new();
         private RapidScanJob? job;
+        private NoiseTerrain? noiseTerrain;
+        private HeightmapExporter? heightmap;
         private string? pendingDeleteConfirm;
         private long pendingDeleteConfirmMs;
 
@@ -41,12 +44,12 @@ namespace RapidsExporter
                 .WithDescription("Find and export worldgen rapids (rapid-water sources).")
                 .RequiresPrivilege(Privilege.controlserver)
                 .BeginSubCommand("scan")
-                    .WithDescription("Scan a square area around the center (absolute block coords, default world spawn). mode: exact = full generation, real rapid blocks + likelihoods (default); fast = terrain-only generation in memory + replay of the rapid generator (~5x faster, approximate). chunks: keep = leave generated chunks in the save (default), delete = delete them again (THROWAWAY WORLDS ONLY).")
+                    .WithDescription("Scan a square area around the center (absolute block coords, default world spawn). mode: exact = full generation, real rapid blocks + likelihoods (default); fast = terrain-only generation in memory + replay (~2.5x faster, approximate); noise = no chunks at all, terrain computed from the seed on all CPU cores + replay (fastest, approximate, no caves). chunks: keep = leave generated chunks in the save (default), delete = delete them again (THROWAWAY WORLDS ONLY).")
                     .WithArgs(
                         p.OptionalInt("radius-blocks", 2048),
-                        p.OptionalWordRange("mode", "exact", "fast"),
+                        p.OptionalWordRange("mode", "exact", "fast", "noise"),
                         p.OptionalWordRange("chunks", "keep", "delete"),
-                        p.OptionalInt("concurrency", 8),
+                        p.OptionalInt("concurrency", 0),
                         p.OptionalInt("center-x", int.MinValue),
                         p.OptionalInt("center-z", int.MinValue))
                     .HandleWith(OnScan)
@@ -71,7 +74,65 @@ namespace RapidsExporter
                 .BeginSubCommand("reset")
                     .WithDescription("Delete the saved scan state and results for this world.")
                     .HandleWith(OnReset)
+                .EndSubCommand()
+                .BeginSubCommand("heightmap")
+                    .WithDescription("Export a terrain height map (computed from the seed, no chunks generated) as color PNG + raw 16-bit PNG + world.json. Center defaults to world spawn.")
+                    .WithArgs(
+                        p.OptionalInt("half-size-blocks", 100000),
+                        p.OptionalInt("output-px", 4000),
+                        p.OptionalInt("center-x", int.MinValue),
+                        p.OptionalInt("center-z", int.MinValue))
+                    .HandleWith(OnHeightmap)
+                .EndSubCommand()
+                .BeginSubCommand("verifynoise")
+                    .WithDescription("Compare the seed-computed terrain (noise mode / height map) against all currently loaded, really generated map regions and chunks.")
+                    .HandleWith(OnVerifyNoise)
                 .EndSubCommand();
+        }
+
+        private static int DefaultThreads => Math.Max(1, Environment.ProcessorCount - 2);
+
+        /// <summary>Main thread only. Shared by noise scans, height map export and verification.</summary>
+        private NoiseTerrain GetNoiseTerrain() => noiseTerrain ??= new NoiseTerrain(sapi);
+
+        private TextCommandResult OnHeightmap(TextCommandCallingArgs args)
+        {
+            int halfSize = (int)args[0];
+            int outputPx = (int)args[1];
+            int centerX = (int)args[2];
+            int centerZ = (int)args[3];
+            if (halfSize <= 0 || halfSize > MaxRadius) return TextCommandResult.Error($"half-size-blocks must be in (0, {MaxRadius}]");
+            if (outputPx < 16 || outputPx > 12000) return TextCommandResult.Error("output-px must be in [16, 12000]");
+            if ((centerX == int.MinValue) != (centerZ == int.MinValue)) return TextCommandResult.Error("Give both center-x and center-z, or neither.");
+            if (centerX == int.MinValue)
+            {
+                var spawn = sapi.World.DefaultSpawnPosition.AsBlockPos;
+                centerX = spawn.X;
+                centerZ = spawn.Z;
+            }
+
+            LoadConfig();
+            heightmap ??= new HeightmapExporter(sapi, log);
+            NoiseTerrain terrain;
+            try { terrain = GetNoiseTerrain(); }
+            catch (Exception e) { return TextCommandResult.Error("Cannot compute terrain from the seed: " + e.Message); }
+            if (!heightmap.TryStart(terrain, config, Folder, centerX, centerZ, halfSize, outputPx, DefaultThreads, args.Caller.Player as IServerPlayer))
+                return TextCommandResult.Error("A height map export is already running.");
+            return TextCommandResult.Success($"Height map export started ({DefaultThreads} threads). Output folder: {Folder}");
+        }
+
+        private TextCommandResult OnVerifyNoise(TextCommandCallingArgs args)
+        {
+            NoiseTerrain terrain;
+            try { terrain = GetNoiseTerrain(); }
+            catch (Exception e) { return TextCommandResult.Error("Cannot compute terrain from the seed: " + e.Message); }
+            var caller = args.Caller.Player as IServerPlayer;
+            NoiseVerifier.Start(sapi, log, terrain, msg =>
+            {
+                log.Notification(msg);
+                if (caller != null) sapi.Event.EnqueueMainThreadTask(() => Util.Notify(caller, msg), "rapidsexporter-notify");
+            });
+            return TextCommandResult.Success("Verifying against loaded regions/chunks...");
         }
 
         public void Dispose()
@@ -98,7 +159,7 @@ namespace RapidsExporter
             if (job != null) return job;
             var state = RapidScanJob.TryLoadState(Folder);
             if (state == null) return null;
-            job = new RapidScanJob(sapi, log, () => config, Folder, state);
+            job = new RapidScanJob(sapi, log, () => config, GetNoiseTerrain, Folder, state);
             return job;
         }
 
@@ -110,14 +171,16 @@ namespace RapidsExporter
                 return TextCommandResult.Error("An unfinished scan exists. Use /rapids resume, or /rapids reset to discard it.");
 
             int radius = (int)args[0];
-            var mode = (args[1] as string) == "fast" ? ScanMode.Fast : ScanMode.Exact;
+            var mode = (args[1] as string) switch { "fast" => ScanMode.Fast, "noise" => ScanMode.Noise, _ => ScanMode.Exact };
             bool deleteChunks = (args[2] as string) == "delete";
             int concurrency = (int)args[3];
             int centerX = (int)args[4];
             int centerZ = (int)args[5];
 
             if (radius <= 0 || radius > MaxRadius) return TextCommandResult.Error($"radius-blocks must be in (0, {MaxRadius}]");
-            if (concurrency < 1 || concurrency > 64) return TextCommandResult.Error("concurrency must be in [1, 64]");
+            if (concurrency == 0) concurrency = mode == ScanMode.Noise ? DefaultThreads : 8;
+            if (concurrency < 1 || concurrency > 64) return TextCommandResult.Error("concurrency must be in [1, 64] (0 = automatic)");
+            if (mode == ScanMode.Noise && deleteChunks) return TextCommandResult.Error("noise mode does not generate any chunks; 'delete' is not needed.");
             if ((centerX == int.MinValue) != (centerZ == int.MinValue)) return TextCommandResult.Error("Give both center-x and center-z, or neither.");
             if (RapidScanJob.CountColumns(0, 0, radius) > int.MaxValue) return TextCommandResult.Error("Area too large.");
 
@@ -154,8 +217,13 @@ namespace RapidsExporter
                 TotalColumns = RapidScanJob.CountColumns(centerX, centerZ, radius),
                 StartedUtc = DateTime.UtcNow
             };
-            job = new RapidScanJob(sapi, log, () => config, Folder, state);
-            job.Start(args.Caller.Player as IServerPlayer);
+            job = new RapidScanJob(sapi, log, () => config, GetNoiseTerrain, Folder, state);
+            try { job.Start(args.Caller.Player as IServerPlayer); }
+            catch (Exception e)
+            {
+                log.Error("[rapids] Could not start scan: {0}", e);
+                return TextCommandResult.Error("Could not start scan: " + e.Message);
+            }
             return TextCommandResult.Success($"Started. Output folder: {Folder}");
         }
 
@@ -166,7 +234,12 @@ namespace RapidsExporter
             if (j == null) return TextCommandResult.Error("No saved scan. Use /rapids scan.");
             if (j.State.Finished) return TextCommandResult.Error("The saved scan already finished. Use /rapids export, or /rapids reset and scan again.");
             LoadConfig();
-            j.Start(args.Caller.Player as IServerPlayer);
+            try { j.Start(args.Caller.Player as IServerPlayer); }
+            catch (Exception e)
+            {
+                log.Error("[rapids] Could not resume scan: {0}", e);
+                return TextCommandResult.Error("Could not resume scan: " + e.Message);
+            }
             return TextCommandResult.Success();
         }
 

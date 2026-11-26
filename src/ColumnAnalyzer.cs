@@ -1,4 +1,6 @@
 using System.Collections.Generic;
+using RapidsExporter.Noise;
+using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 using Vintagestory.API.Server;
 using Vintagestory.ServerMods;
@@ -21,14 +23,23 @@ namespace RapidsExporter
         public long Predicted { get; set; }
         /// <summary>Fast mode: peeks the server never answered, re-done as a full (exact) load.</summary>
         public long PeekFallbacks { get; set; }
+        /// <summary>Noise mode: chunks skipped without replay (too cold, or terrain cannot reach spring height).</summary>
+        public long Skipped { get; set; }
+        /// <summary>Noise mode: candidate chunks checked against a real Terrain-pass peek.</summary>
+        public long Verified { get; set; }
+        /// <summary>Noise mode: rapids predicted from noise terrain that the real blocks (caves, soil, tall grass) rule out.</summary>
+        public long VerifyRejected { get; set; }
+        /// <summary>Noise mode: rapids found in a verified chunk that the noise terrain did not predict.</summary>
+        public long VerifyAdded { get; set; }
 
         public void Add(ReplayStats o)
         {
             Matched += o.Matched; Unexplained += o.Unexplained; CertainMissing += o.CertainMissing;
             PossibleNotGenerated += o.PossibleNotGenerated; Predicted += o.Predicted; PeekFallbacks += o.PeekFallbacks;
+            Skipped += o.Skipped; Verified += o.Verified; VerifyRejected += o.VerifyRejected; VerifyAdded += o.VerifyAdded;
         }
 
-        public override string ToString() => $"replay: matched {Matched}, unexplained {Unexplained}, certain-missing {CertainMissing}, possible-not-generated {PossibleNotGenerated}, predicted {Predicted}, peek fallbacks {PeekFallbacks}";
+        public override string ToString() => $"replay: matched {Matched}, unexplained {Unexplained}, certain-missing {CertainMissing}, possible-not-generated {PossibleNotGenerated}, predicted {Predicted}, peek fallbacks {PeekFallbacks}, skipped {Skipped}, verified {Verified} (rejected {VerifyRejected}, added {VerifyAdded})";
     }
 
     public class ColumnAnalyzer
@@ -36,6 +47,7 @@ namespace RapidsExporter
         private readonly ColumnScanner scanner;
         private readonly RivuletReplay replay;
         private readonly string rapidSourceCode;
+        private readonly Block rock;
 
         public int RapidSourceBlockTypes => scanner.RapidSourceBlockTypes;
 
@@ -43,7 +55,9 @@ namespace RapidsExporter
         {
             scanner = new ColumnScanner(sapi);
             replay = new RivuletReplay(sapi);
-            rapidSourceCode = GlobalConfig.GetInstance(sapi).rivuletRapidWaterBlockCode.ToShortString();
+            var gcfg = GlobalConfig.GetInstance(sapi);
+            rapidSourceCode = gcfg.rivuletRapidWaterBlockCode.ToShortString();
+            rock = sapi.World.GetBlock(gcfg.defaultRockId);
         }
 
         /// <summary>Fully generated column: real rapid blocks, annotated with the replay's likelihood.</summary>
@@ -106,6 +120,45 @@ namespace RapidsExporter
             {
                 string? outflow = replay.CheckPlacement(column, a, ref structures, carved);
                 if (outflow == null || !a.IsRapid) continue;
+                stats.Predicted++;
+                result.Add(Predicted(a, outflow, generated: false));
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// No chunk at all: terrain from <see cref="NoiseTerrain"/> (GenTerra output only, no caves/structures),
+        /// replay of the rapid generator on it. Thread-safe.
+        /// </summary>
+        public List<RapidSource> AnalyzeNoise(NoiseTerrain terrain, int chunkX, int chunkZ, ReplayStats stats)
+        {
+            var result = new List<RapidSource>();
+            var region = terrain.RegionOfChunk(chunkX, chunkZ);
+            if (replay.MountainSideQuantity(region.ClimateMap, chunkX, chunkZ, out _) <= 0) 
+            {
+                stats.Skipped++;
+                return result;
+            }
+            var ct = terrain.ForChunk(chunkX, chunkZ);
+            if (ct.MaxHeight < RivuletReplay.MinSpringY + 2)
+            {
+                stats.Skipped++;
+                return result;
+            }
+
+            var attempts = replay.MountainAttempts(region.ClimateMap, chunkX, chunkZ, ct.IsAboveSurface);
+
+            List<Cuboidi>? structures = null;
+            var carved = new HashSet<int>();
+            Block? BlockAt(int lx, int y, int lz) => ct.IsSolid(lx, y, lz) ? rock : replay.Air;
+            foreach (var raw in attempts)
+            {
+                // Plain-water mountain springs need y <= seaLevel + 20 but also y >= seaLevel * 1.1 + 10, so with
+                // the usual world heights they never place (or carve) anything; then only rapid attempts matter.
+                if (!raw.IsRapid && RivuletReplay.PlainSpringsNeverPlace) continue;
+                var a = RivuletReplay.WithY(raw, ct.Height(raw.X - chunkX * 32, raw.Z - chunkZ * 32) - 2);
+                string? outflow = replay.CheckPlacement(BlockAt, a, ref structures, walkStructures: false, carved);
+                if (outflow == null) continue;
                 stats.Predicted++;
                 result.Add(Predicted(a, outflow, generated: false));
             }

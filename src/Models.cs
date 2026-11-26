@@ -26,6 +26,15 @@ namespace RapidsExporter
         public int PeekTimeoutSeconds { get; set; } = 20;
 
         /// <summary>
+        /// Noise mode: re-check every chunk where the noise terrain predicts a rapid with an in-memory Terrain-pass
+        /// peek (adds caves, soil and tall grass; makes results equal to fast mode). Costs one peek per ~150 chunks.
+        /// </summary>
+        public bool NoiseVerifyCandidates { get; set; } = true;
+
+        /// <summary>Noise mode: verification peeks in flight at once.</summary>
+        public int NoiseVerifyConcurrency { get; set; } = 8;
+
+        /// <summary>
         /// With deletion enabled, a scanned column is deleted only once every column within this many
         /// chunks is scanned too, because worldgen of a column depends on neighbours this far out.
         /// </summary>
@@ -39,7 +48,9 @@ namespace RapidsExporter
         /// <summary>Full generation (load, or generate and save): real rapid blocks plus replay likelihoods.</summary>
         Exact,
         /// <summary>Terrain-pass-only generation in memory plus replay of the rapid generator: ~5x faster, approximate.</summary>
-        Fast
+        Fast,
+        /// <summary>No chunks at all: terrain computed per column from the seed (GenTerra port) on all CPU cores, plus replay.</summary>
+        Noise
     }
 
     /// <summary>Persisted at ModData/rapidsexporter/&lt;savegame&gt;/job.json so long scans can be resumed.</summary>

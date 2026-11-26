@@ -18,6 +18,7 @@ namespace RapidsExporter
         public override void Dispose()
         {
             commands?.Dispose();
+            Noise.LandformThreadSafetyPatch.Remove();
         }
     }
 }

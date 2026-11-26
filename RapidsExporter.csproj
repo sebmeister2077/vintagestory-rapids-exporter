@@ -38,6 +38,14 @@
             <HintPath>$(VsDir)\Lib\Newtonsoft.Json.dll</HintPath>
             <Private>false</Private>
         </Reference>
+        <Reference Include="SkiaSharp">
+            <HintPath>$(VsDir)\Lib\SkiaSharp.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+        <Reference Include="0Harmony">
+            <HintPath>$(VsDir)\Lib\0Harmony.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
     </ItemGroup>
 
     <ItemGroup>
